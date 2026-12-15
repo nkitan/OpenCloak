@@ -15,4 +15,4 @@ variable fps for generating data sets.
 ## Setup
 
 make sure you have opencv and numpy    
-run main.py
+run scripts/main.py
