@@ -16,3 +16,7 @@ variable fps for generating data sets.
 
 make sure you have opencv and numpy    
 run scripts/main.py
+
+## License
+
+MIT — see [LICENSE](LICENSE).
