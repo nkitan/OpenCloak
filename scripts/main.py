@@ -1,99 +1,141 @@
-import cv2
-import keyboard
-import numpy
-import time
+from __future__ import annotations
 
-fps = 30
-wait = 33.33
+import argparse
+import sys
+from pathlib import Path
 
-def updtFps(fps):
-    if(fps < 0)
-     fps = 1
-    wait = int((1/fps)*1000.00)
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
-def empty(a):
-    pass
+from opencloak.mask import HsvRange, compute_wait_ms
 
-def getBase(): 
-    cam = cv2.VideoCapture(0)
+DEFAULT_RED_CLOAK = HsvRange(h_min=170, s_min=120, v_min=70, h_max=10, s_max=255, v_max=255)
 
+
+def build_mask(hsv_frame, hsv_range: HsvRange, kernel, feather_ksize: int, cv2, np):
+    """Build a morphologically refined, feathered alpha mask for the cloak region."""
+    mask = np.zeros(hsv_frame.shape[:2], dtype=np.uint8)
+    for lower, upper in hsv_range.subranges():
+        sub = cv2.inRange(hsv_frame, np.array(lower, dtype=np.uint8), np.array(upper, dtype=np.uint8))
+        mask = cv2.bitwise_or(mask, sub)
+
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=2)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+    mask = cv2.dilate(mask, kernel, iterations=1)
+
+    if feather_ksize >= 3 and feather_ksize % 2 == 1:
+        mask = cv2.GaussianBlur(mask, (feather_ksize, feather_ksize), 0)
+    return mask
+
+
+def composite_frame(background, frame, mask, np):
+    """Blend background and live frame smoothly using float32 alpha compositing."""
+    alpha = (mask.astype(np.float32) / 255.0)[..., np.newaxis]
+    blended = background.astype(np.float32) * alpha + frame.astype(np.float32) * (1.0 - alpha)
+    return np.clip(blended, 0, 255).astype(np.uint8)
+
+
+def capture_background(cam, wait_ms: int, cv2):
+    """Show live preview until the user presses 's' to lock the background frame."""
     while True:
-        ret,current = cam.read()
-        cv2.imshow("RESULT",current)
-        if cv2.waitKey(wait) & 0xFF == ord('s'):
-                base = current.copy()
-                cam.release()
-                cv2.destroyAllWindows()
-                return base
-
-def colorPicker(): 
-    cam = cv2.VideoCapture(0)
-    cv2.namedWindow("OPTIONS")
-    cv2.resizeWindow("OPTIONS",640,290)
-    
-    cv2.createTrackbar("Hue <","OPTIONS",0,179,empty)
-    cv2.createTrackbar("Hue >","OPTIONS",179,179,empty)
-    cv2.createTrackbar("Sat <","OPTIONS",0,255,empty)
-    cv2.createTrackbar("Sat >","OPTIONS",255,255,empty)
-    cv2.createTrackbar("Val <","OPTIONS",0,255,empty)
-    cv2.createTrackbar("Val >","OPTIONS",255,255,empty)
-    
-    while True:
-        ret,current = cam.read()
-        if ret:
-            HSVimg = cv2.cvtColor(current,cv2.COLOR_BGR2HSV)
-            hmin = cv2.getTrackbarPos("Hue <","OPTIONS")
-            hmax = cv2.getTrackbarPos("Hue >","OPTIONS")
-            smin = cv2.getTrackbarPos("Sat <","OPTIONS")
-            smax = cv2.getTrackbarPos("Sat >","OPTIONS")
-            vmin = cv2.getTrackbarPos("Val <","OPTIONS")
-            vmax = cv2.getTrackbarPos("Val >","OPTIONS")
-        
-            lower = numpy.array([hmin,smin,vmin])
-            upper = numpy.array([hmax,smax,vmax])
-            mask = cv2.inRange(HSVimg,lower,upper)
-    
-            result = cv2.bitwise_and(current,current,mask=mask)
-            cv2.imshow("RESULT",result)
-            
-            if cv2.waitKey(wait) & 0xFF == ord('s'):
-                cam.release()
-                cv2.destroyAllWindows()
-                return lower,upper
+        ret, frame = cam.read()
+        if not ret:
+            continue
+        frame = cv2.flip(frame, 1)
+        cv2.putText(
+            frame,
+            "Press 's' to capture background ('q' to quit)",
+            (16, 32),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 255, 255),
+            2,
+        )
+        cv2.imshow("OpenCloak", frame)
+        key = cv2.waitKey(wait_ms) & 0xFF
+        if key == ord("s"):
+            return frame.copy()
+        if key == ord("q"):
+            return None
 
 
-def main():
-    base = getBase()
-    lower,upper=colorPicker()
-    cv2.namedWindow("options")
-    cv2.resizeWindow("options",480,100)
-    cv2.createTrackbar("fps","options",0,500,updtFps)
+def run(camera_index: int, fps: int, feather: int) -> int:
+    try:
+        import cv2
+        import numpy as np
+    except ImportError as exc:
+        print(f"Missing OpenCV/NumPy dependency: {exc}. Install with: uv sync --extra cv", file=sys.stderr)
+        return 1
 
-    cap = cv2.VideoCapture(0)
-    while True:
-        ret,frame = cap.read() 
-        if ret:
-            HSVimg = cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)
-            cloak = cv2.inRange(HSVimg,lower,upper)
+    wait_ms = compute_wait_ms(fps)
+    kernel = np.ones((3, 3), np.uint8)
 
-            #Refine the cloak
-            cloak = cv2.morphologyEx(cloak,cv2.MORPH_OPEN,numpy.ones((3,3),numpy.uint8),iterations=2)
-            cloak = cv2.morphologyEx(cloak,cv2.MORPH_DILATE,numpy.ones((3,3),numpy.uint8),iterations=1)
-            invertedCloak = cv2.bitwise_not(cloak)
-            
-            #get background and foreground
-            back = cv2.bitwise_and(base,base,mask=cloak)
-            fore = cv2.bitwise_and(frame,frame,mask=invertedCloak)
+    cam = cv2.VideoCapture(camera_index)
+    if not cam.isOpened():
+        print(f"Failed to open camera index {camera_index}", file=sys.stderr)
+        return 1
 
-            #calculate result by adding foreground with background
-            result = cv2.addWeighted(back,1,fore,1,0)
-            cv2.imshow("RESULT",result)
+    try:
+        background = capture_background(cam, wait_ms, cv2)
+        if background is None:
+            return 0
 
-        if cv2.waitKey(wait) and 0xFF == ord('q'):
-            cap.release()
-            cv2.destroyAllWindows()
-            break 
-   
+        cv2.namedWindow("Options")
+        cv2.resizeWindow("Options", 560, 280)
+        cv2.createTrackbar("Hue Min", "Options", DEFAULT_RED_CLOAK.h_min, 179, lambda _v: None)
+        cv2.createTrackbar("Hue Max", "Options", DEFAULT_RED_CLOAK.h_max, 179, lambda _v: None)
+        cv2.createTrackbar("Sat Min", "Options", DEFAULT_RED_CLOAK.s_min, 255, lambda _v: None)
+        cv2.createTrackbar("Sat Max", "Options", DEFAULT_RED_CLOAK.s_max, 255, lambda _v: None)
+        cv2.createTrackbar("Val Min", "Options", DEFAULT_RED_CLOAK.v_min, 255, lambda _v: None)
+        cv2.createTrackbar("Val Max", "Options", DEFAULT_RED_CLOAK.v_max, 255, lambda _v: None)
 
-if __name__ == '__main__':
-    main()
+        while True:
+            ret, frame = cam.read()
+            if not ret:
+                continue
+            frame = cv2.flip(frame, 1)
+            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+
+            hsv_range = HsvRange(
+                h_min=cv2.getTrackbarPos("Hue Min", "Options"),
+                h_max=cv2.getTrackbarPos("Hue Max", "Options"),
+                s_min=cv2.getTrackbarPos("Sat Min", "Options"),
+                s_max=max(
+                    cv2.getTrackbarPos("Sat Min", "Options"),
+                    cv2.getTrackbarPos("Sat Max", "Options"),
+                ),
+                v_min=cv2.getTrackbarPos("Val Min", "Options"),
+                v_max=max(
+                    cv2.getTrackbarPos("Val Min", "Options"),
+                    cv2.getTrackbarPos("Val Max", "Options"),
+                ),
+            )
+
+            mask = build_mask(hsv, hsv_range, kernel, feather, cv2, np)
+            result = composite_frame(background, frame, mask, np)
+            cv2.imshow("OpenCloak", result)
+
+            key = cv2.waitKey(wait_ms) & 0xFF
+            if key == ord("b"):
+                background = frame.copy()
+            elif key == ord("q"):
+                break
+    finally:
+        cam.release()
+        cv2.destroyAllWindows()
+
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Real-time HSV invisibility cloak compositor.")
+    parser.add_argument("--camera", type=int, default=0, help="Camera device index (default: 0)")
+    parser.add_argument("--fps", type=int, default=30, help="Target FPS cap (default: 30)")
+    parser.add_argument("--feather", type=int, default=11, help="Odd Gaussian feather kernel size (default: 11)")
+    args = parser.parse_args()
+    return run(args.camera, args.fps, args.feather)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,21 +1,28 @@
-# openCloak
-> ***the invisibility cloak from harry potter, now in real life***
+# OpenCloak
 
+Real-time HSV invisibility cloak compositor with hue-wrap support (great for red cloaks), morphological cleanup, and feathered Gaussian alpha blending.
 
-utilizes color detection to detect cloth / object of the specified color and then replaces the part with a base image
+## Improvements in v2.0
 
-**requires OpenCV and numpy**
+- Fixed syntax error in FPS callback, bitwise `cv2.waitKey` bug, and float `waitKey` delay
+- Single reusable `VideoCapture` handle (press `b` anytime to refresh background, `q` to quit)
+- Hue wraparound support (`h_min > h_max`) for red cloaks
+- Preallocated morphological kernel (`MORPH_OPEN` + `MORPH_CLOSE` + `dilate`) + feathered float32 alpha blending for smooth edges
+- Pure Python core (`opencloak/`) with offline unit tests
 
-### features
+## Usage
 
-select a base image at the beginning.                           
-select cloak color with fine tuning.                                          
-variable fps for generating data sets.
+```bash
+uv sync --extra cv
+python3 scripts/main.py --camera 0 --fps 30 --feather 11
+```
 
-## Setup
+## Verification
 
-make sure you have opencv and numpy    
-run scripts/main.py
+```bash
+python3 -m unittest discover -s tests -v
+bash scripts/verify.sh
+```
 
 ## License
 
